@@ -14,6 +14,7 @@ import sys
 _REDACTED = "\u00abredacted\u00bb"
 _secrets: list[str] = []
 
+
 class SessionEnded(BaseException):
     """stdin is exhausted: the session is over, nothing was declined badly.
 

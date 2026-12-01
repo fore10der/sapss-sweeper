@@ -1,26 +1,33 @@
 """Interactive authentication against the Telegram user API.
 
-The user API is the only way in: no bot tokens. Credentials are asked for on
-every run and nothing is persisted (``in_memory=True``), so a run leaves no
-session file and no credential in the transcript.
+The user API is the only way in: no bot tokens.
+
+Authorization is stored in a private Pyrogram session file on this machine
+(``~/.local/share/sapss-sweeper/sapss-sweeper.session`` by default). A later
+run reuses it without asking for a login code or two-factor password, and the
+CLI does not need to stay running between uses. The session file is created
+with owner-only permissions and is never printed or exported.
 """
 
 from __future__ import annotations
 
+import sqlite3
+from pathlib import Path
+
 from pyrogram import Client, errors, types
 
-from . import errors_map, ui
+from . import errors_map, storage, ui
 
 CLIENT_NAME = "sapss-sweeper"
 
 
-def _build_client(api_id: int, api_hash: str, session_string: str) -> Client:
+def _build_client(api_id: int | None, api_hash: str | None, workdir: Path) -> Client:
     return Client(
         CLIENT_NAME,
         api_id=api_id,
         api_hash=api_hash,
-        session_string=session_string or None,
-        in_memory=True,
+        workdir=str(workdir),
+        in_memory=False,
     )
 
 
@@ -35,15 +42,44 @@ async def _shutdown(client: Client) -> None:
             pass
 
 
-async def _login_with_session(api_id: int, api_hash: str, session_string: str) -> Client | None:
+def _secure_session() -> bool:
+    """Enforce 700/600 on the state directory, or report why we cannot."""
+    try:
+        storage.harden()
+    except OSError as exc:
+        ui.error(
+            f"The Telegram session could not be secured ({exc.strerror or exc}).",
+            f"Check ownership and permissions on {storage.data_dir()}; the tool will not "
+            "use a session it cannot protect.",
+        )
+        return False
+    return True
+
+
+def _discard_invalid_session(problem: str, action: str) -> None:
+    """Remove a session Telegram rejected, then explain how to log in again."""
+    try:
+        storage.discard_session()
+    except OSError as exc:
+        ui.error(
+            f"{problem} The files could not be removed ({exc.strerror or exc}).",
+            f"Delete the session files in {storage.data_dir()} and run again.",
+        )
+        return
+    ui.error(problem, action)
+
+
+async def _login_with_session(
+    api_id: int, api_hash: str, session_string: str, workdir: Path
+) -> Client | None:
     """Authenticate with a Pyrogram-compatible session string."""
-    client = _build_client(api_id, api_hash, session_string)
+    client = _build_client(api_id, api_hash, workdir)
     try:
         await client.start()
         await client.get_me()
     except errors.Unauthorized:
         await _shutdown(client)
-        ui.error(
+        _discard_invalid_session(
             "That session string is no longer authorized for this account.",
             "Paste a fresh session string, or press Enter at the session "
             "prompt to log in interactively.",
@@ -51,7 +87,7 @@ async def _login_with_session(api_id: int, api_hash: str, session_string: str) -
         return None
     except (errors.BadRequest, ValueError) as exc:
         await _shutdown(client)
-        ui.error(
+        _discard_invalid_session(
             f"The session string could not be used ({exc.__class__.__name__}).",
             "Paste a complete Pyrogram-compatible session string, or press "
             "Enter at the session prompt to log in interactively.",
@@ -100,9 +136,9 @@ async def _ask_code(phone_number: str, phone_code_hash: str, client: Client) -> 
             return None
 
 
-async def _login_interactively(api_id: int, api_hash: str) -> Client | None:
-    """Run Telegram's user-account login flow for this run only."""
-    client = _build_client(api_id, api_hash, "")
+async def _login_interactively(api_id: int, api_hash: str, workdir: Path) -> Client | None:
+    """Run Telegram's user-account login flow and save the session on disk."""
+    client = _build_client(api_id, api_hash, workdir)
     try:
         await client.connect()
         if await client.storage.user_id():
@@ -156,6 +192,20 @@ async def _login_interactively(api_id: int, api_hash: str) -> Client | None:
         await client.initialize()
         client.me = await client.get_me()
         return client
+    except errors.ApiIdInvalid:
+        await _shutdown(client)
+        _discard_invalid_session(
+            "Telegram rejected the API_ID/API_HASH.",
+            "Re-enter the credentials from https://my.telegram.org on the next run.",
+        )
+        return None
+    except sqlite3.Error as exc:
+        await _shutdown(client)
+        ui.error(
+            f"The session file could not be written ({exc}).",
+            f"Check that {storage.data_dir()} is writable by this account and run again.",
+        )
+        return None
     except Exception as exc:  # noqa: BLE001
         problem, action = errors_map.describe(exc)
         ui.error(problem, action)
@@ -163,8 +213,68 @@ async def _login_interactively(api_id: int, api_hash: str) -> Client | None:
         return None
 
 
-async def authenticate() -> Client | None:
-    """Prompt for credentials and return a started client, or ``None`` to quit."""
+async def _resume_saved(workdir: Path) -> Client | None:
+    """Reuse the saved session, or remove it and report that login is needed."""
+    # A saved session embeds its API ID and auth key, so no credentials are
+    # needed to reuse it. API credentials are only requested for a new login.
+    client = _build_client(None, None, workdir)
+    try:
+        await client.start()
+    except errors.AuthKeyDuplicated:
+        await _shutdown(client)
+        _discard_invalid_session(
+            "Telegram invalidated the saved authorization because its key was used elsewhere.",
+            "Log in again when asked; do not copy this session file to another machine.",
+        )
+        return None
+    except errors_map.SESSION_ERRORS:
+        await _shutdown(client)
+        _discard_invalid_session(
+            "The saved Telegram authorization is no longer valid: Telegram revoked or expired it.",
+            "Log in again when asked; a saved session does not prevent Telegram from revoking it.",
+        )
+        return None
+    except AttributeError:
+        await _shutdown(client)
+        _discard_invalid_session(
+            "The saved session is incomplete and cannot be reused.",
+            "Log in again when asked; the incomplete session file was removed.",
+        )
+        return None
+    except (sqlite3.Error, ValueError) as exc:
+        await _shutdown(client)
+        _discard_invalid_session(
+            f"The saved Telegram session file could not be read ({exc.__class__.__name__}).",
+            "Log in again when asked; the unreadable session file was removed.",
+        )
+        return None
+    except Exception as exc:  # noqa: BLE001 - keep the saved session for a later retry
+        await _shutdown(client)
+        problem, action = errors_map.describe(exc)
+        ui.error(problem, action)
+        return None
+
+    if client.me is None:
+        await _shutdown(client)
+        _discard_invalid_session(
+            "The saved Telegram authorization did not return an account.",
+            "Log in again when asked.",
+        )
+        return None
+
+    if not _secure_session():
+        await _shutdown(client)
+        return None
+
+    ui.info(
+        f"Using the saved Telegram authorization for {client.me.first_name} "
+        f"(account ID {client.me.id})."
+    )
+    return client
+
+
+def _ask_api_credentials() -> tuple[int, str] | None:
+    """Ask for the API ID/hash once, when a new login or reauthentication is needed."""
     while True:
         api_id_text = ui.prompt("API_ID (from my.telegram.org):")
         if api_id_text.lower() in {"q", "quit"}:
@@ -188,14 +298,54 @@ async def authenticate() -> Client | None:
             )
             continue
         ui.register_secret(api_hash)
+        return api_id, api_hash
 
-        session_string = ui.secret_prompt("Session string, optional - press Enter to log in interactively:")
-        if session_string:
-            ui.register_secret(session_string)
-            client = await _login_with_session(api_id, api_hash, session_string)
-        else:
-            client = await _login_interactively(api_id, api_hash)
 
+async def _login(workdir: Path) -> Client | None:
+    """Obtain a new authorization: optional session string, then interactive login."""
+    credentials = _ask_api_credentials()
+    if credentials is None:
+        return None
+    api_id, api_hash = credentials
+
+    session_string = ui.secret_prompt(
+        "Session string, optional - press Enter to log in interactively:"
+    )
+    if session_string:
+        ui.register_secret(session_string)
+        return await _login_with_session(api_id, api_hash, session_string, workdir)
+    return await _login_interactively(api_id, api_hash, workdir)
+
+
+async def authenticate() -> Client | None:
+    """Reuse the saved session, or log in; ``None`` means there is nothing to do."""
+    try:
+        workdir = storage.prepare_data_dir()
+    except OSError as exc:
+        ui.error(
+            f"Could not create the private session directory {storage.data_dir()} "
+            f"({exc.strerror or exc}).",
+            "Point SAPSS_SWEEPER_DATA_DIR at a directory only this OS user can access, "
+            "or fix that directory's ownership and permissions.",
+        )
+        return None
+
+    if storage.has_session():
+        client = await _resume_saved(workdir)
         if client is not None:
-            ui.info(f"Logged in as {client.me.first_name} (account ID {client.me.id}).")
             return client
+        if storage.has_session():
+            # Transient failure (for example a network problem): keep the
+            # saved authorization for the next run instead of deleting it.
+            return None
+        # Telegram rejected the saved authorization and it was removed; fall
+        # through so the user can authenticate again in this same run.
+
+    client = await _login(workdir)
+    if client is None:
+        return None
+    if not _secure_session():
+        await _shutdown(client)
+        return None
+    ui.info(f"Logged in as {client.me.first_name} (account ID {client.me.id}).")
+    return client

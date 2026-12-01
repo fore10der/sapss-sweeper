@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import sys
 
-from . import app, ui
+from . import app, storage, ui
 
 
 def main() -> None:
+    storage.lock_down_umask()
     try:
         sys.exit(asyncio.run(app.run()))
     except ui.SessionEnded:

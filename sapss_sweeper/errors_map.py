@@ -35,6 +35,7 @@ PERMISSION_ERRORS = (
 #: The credential itself stopped working.
 SESSION_ERRORS = (
     errors.AuthKeyUnregistered,
+    errors.AuthKeyDuplicated,
     errors.SessionRevoked,
     errors.SessionExpired,
     errors.Unauthorized,
@@ -109,7 +110,8 @@ def describe(exc: BaseException) -> tuple[str, str]:
     if isinstance(exc, SESSION_ERRORS):
         return (
             "The Telegram session is no longer valid for this account.",
-            "Run the program again with a fresh session string, or log in again.",
+            "Run the program again and log in when prompted; Telegram can revoke "
+            "or expire a saved session at any time.",
         )
     if isinstance(exc, PERMISSION_ERRORS):
         return (

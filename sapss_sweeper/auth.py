@@ -156,6 +156,7 @@ async def _login_interactively(api_id: int, api_hash: str, workdir: Path) -> Cli
                 continue
             ui.register_secret(phone_number)
             try:
+                ui.info("Requesting a Telegram confirmation code.")
                 sent_code = await client.send_code(phone_number)
             except errors.PhoneNumberInvalid:
                 ui.error(
@@ -164,6 +165,10 @@ async def _login_interactively(api_id: int, api_hash: str, workdir: Path) -> Cli
                 )
                 continue
             except errors_map.FLOOD_ERRORS as exc:
+                ui.info(
+                    "Telegram rate limited the confirmation-code request: "
+                    f"wait {errors_map.flood_seconds(exc)} seconds."
+                )
                 if not await errors_map.wait_for_flood(exc, False):
                     await _shutdown(client)
                     return None
@@ -175,7 +180,13 @@ async def _login_interactively(api_id: int, api_hash: str, workdir: Path) -> Cli
                 return None
             break
 
-        ui.info("Telegram has sent a confirmation code to this account's devices or SMS.")
+        ui.info(
+            "Telegram accepted the confirmation-code request: "
+            f"type={getattr(sent_code, 'type', None)}, "
+            f"next_type={getattr(sent_code, 'next_type', None)}, "
+            f"timeout={getattr(sent_code, 'timeout', None)} seconds. "
+            "Acceptance does not confirm delivery."
+        )
         signed_in = await _ask_code(phone_number, sent_code.phone_code_hash, client)
 
         if isinstance(signed_in, types.TermsOfService):
